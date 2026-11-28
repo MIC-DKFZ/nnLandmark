@@ -43,6 +43,33 @@ def convert_predicted_logits_to_segmentation_with_correct_shape(predicted_logits
     old_threads = torch.get_num_threads()
     torch.set_num_threads(num_threads_torch)
 
+    segmentation_reverted_cropping, predicted_probabilities = _segmentation_and_cropped_probabilities(
+        predicted_logits, plans_manager, configuration_manager, label_manager, properties_dict)
+
+    # revert cropping
+    predicted_probabilities = label_manager.revert_cropping_on_probabilities(predicted_probabilities,
+                                                                                properties_dict[
+                                                                                    'bbox_used_for_cropping'],
+                                                                                properties_dict[
+                                                                                    'shape_before_cropping'])
+    predicted_probabilities = predicted_probabilities.cpu().numpy()
+    # revert transpose
+    predicted_probabilities = predicted_probabilities.transpose([0] + [i + 1 for i in
+                                                                        plans_manager.transpose_backward])
+    torch.set_num_threads(old_threads)
+
+    return segmentation_reverted_cropping, predicted_probabilities
+
+
+def _segmentation_and_cropped_probabilities(predicted_logits: Union[torch.Tensor, np.ndarray],
+                                            plans_manager: PlansManager,
+                                            configuration_manager: ConfigurationManager,
+                                            label_manager: LabelManager,
+                                            properties_dict: dict):
+    """
+    Resampling, sigmoid and the segmentation in the original geometry. The probabilities are returned as they are,
+    i.e. still cropped to 'bbox_used_for_cropping' and in the transposed (preprocessed) axis order.
+    """
     # resample to original shape
     spacing_transposed = [properties_dict['spacing'][i] for i in plans_manager.transpose_forward]
     current_spacing = configuration_manager.spacing if \
@@ -73,18 +100,6 @@ def convert_predicted_logits_to_segmentation_with_correct_shape(predicted_logits
 
     # revert transpose
     segmentation_reverted_cropping = segmentation_reverted_cropping.transpose(plans_manager.transpose_backward)
-
-    # revert cropping
-    predicted_probabilities = label_manager.revert_cropping_on_probabilities(predicted_probabilities,
-                                                                                properties_dict[
-                                                                                    'bbox_used_for_cropping'],
-                                                                                properties_dict[
-                                                                                    'shape_before_cropping'])
-    predicted_probabilities = predicted_probabilities.cpu().numpy()
-    # revert transpose
-    predicted_probabilities = predicted_probabilities.transpose([0] + [i + 1 for i in
-                                                                        plans_manager.transpose_backward])
-    torch.set_num_threads(old_threads)
 
     return segmentation_reverted_cropping, predicted_probabilities
 
@@ -128,6 +143,63 @@ def _extract_landmark_coord_and_likelihood(probs_zyx: np.ndarray,
     return (int(x), int(y), int(z)), float(a[z, y, x])
 
 
+def _extract_landmark_coord_and_likelihood_from_crop(probs_cropped: np.ndarray,
+                                                     bbox: List[List[int]],
+                                                     shape_before_cropping: List[int],
+                                                     transpose_backward: List[int],
+                                                     top_percent: float = 0.5):
+    """
+    Same result as _extract_landmark_coord_and_likelihood on this channel after revert_cropping_on_probabilities
+    and the backward transpose, without building the full-size volume.
+
+    probs_cropped: one channel, cropped to bbox, in the transposed (preprocessed) axis order.
+    Outside the bbox the reverted volume is 0 (or 1.0 in channel 0, which is set to 0 first), so these voxels
+    never take part: the positive values, the top-k threshold and the masked argmax only involve the crop.
+    The crop keeps the C-order scan order of the full volume, so argmax picks the same first maximum.
+    """
+    # the part of the crop that revert_cropping_on_probabilities (insert_crop_into_image) writes into the volume
+    crop_slices, offset = [], []
+    for (lo, hi), size in zip(bbox, shape_before_cropping):
+        lo, hi = int(lo), int(hi)
+        if hi <= 0 or lo >= size:
+            return None, 0.0  # nothing is inserted
+        img_lo, img_hi = max(lo, 0), min(hi, size)
+        crop_slices.append(slice(img_lo - lo, img_lo - lo + img_hi - img_lo))
+        offset.append(img_lo)
+    probs_cropped = probs_cropped[tuple(crop_slices)]
+
+    # revert transpose (on the crop only)
+    a = np.array(np.asarray(probs_cropped).transpose(transpose_backward), dtype=np.float32, order='C')
+    offset = [offset[i] for i in transpose_backward]
+    if a.ndim == 2:  # (Y, X) -> (1, Y, X), as in export_prediction_from_logits
+        a, offset = a[None], [0, *offset]
+
+    a[a == 1.0] = 0.0  # drop perfect plateaus, as in _extract_landmark_coord_and_likelihood
+
+    if not np.any(a > 0):
+        return None, 0.0
+
+    # Mask to top k% of positive voxels (by value), default 0.5%
+    vals = a[a > 0]
+    n = vals.size
+    k = max(1, int(np.ceil(n * (top_percent / 100.0))))
+    if k < n:
+        thr = np.partition(vals, n - k)[n - k]
+        mask = a >= thr
+    else:
+        mask = a > 0
+    del vals
+
+    if not np.any(mask):
+        z, y, x = np.unravel_index(int(np.argmax(a)), a.shape)
+    else:
+        # Argmax within mask
+        np.putmask(a, ~mask, 0.0)
+        z, y, x = np.unravel_index(int(np.argmax(a)), a.shape)
+    lik = float(a[z, y, x])
+    return (int(x) + offset[2], int(y) + offset[1], int(z) + offset[0]), lik
+
+
 # ──────────────────────────────────────────────────────────────────────────────
 #    Assumes `probabilities_final` is (C, Z, Y, X) after all reversals!
 # ──────────────────────────────────────────────────────────────────────────────
@@ -145,33 +217,34 @@ def export_prediction_from_logits(predicted_array_or_file: Union[np.ndarray, tor
 
     label_manager = plans_manager.get_label_manager(dataset_json_dict_or_file)
 
-    # Convert & resample back to original geometry
-    segmentation_final, probabilities_final = convert_predicted_logits_to_segmentation_with_correct_shape(
-        predicted_array_or_file, plans_manager, configuration_manager, label_manager, properties_dict,
-        return_probabilities=save_probabilities, num_threads_torch=num_threads_torch
-    )
+    # Convert & resample back to original geometry. The landmark coordinates are taken from the cropped
+    # probabilities, one channel at a time, instead of from a full-size (C, Z, Y, X) probability volume and its
+    # float32 copies; the result is the same (see _extract_landmark_coord_and_likelihood_from_crop).
+    old_threads = torch.get_num_threads()
+    torch.set_num_threads(num_threads_torch)
+    segmentation_final, probs_cropped = _segmentation_and_cropped_probabilities(
+        predicted_array_or_file, plans_manager, configuration_manager, label_manager, properties_dict)
+    torch.set_num_threads(old_threads)
     del predicted_array_or_file
 
     # ── save multi-label segmentation (nnU-Net writer handles header/affine etc.)
     rw = plans_manager.image_reader_writer_class()
     rw.write_seg(segmentation_final, output_file_truncated + dataset_json_dict_or_file['file_ending'],
                  properties_dict)
+    del segmentation_final
 
     # ── build flat per-class JSON (keys "1","2",..., no case wrapper), incl. likelihood
-    probs = probabilities_final
-    if isinstance(probs, torch.Tensor):
-        probs = probs.detach().cpu().numpy()
-
-    # Ensure shape (C, Z, Y, X)
-    if probs.ndim == 3:  # (C, Y, X) -> (C, 1, Y, X)
-        probs = probs[:, None, ...]
+    if isinstance(probs_cropped, torch.Tensor):
+        probs_cropped = probs_cropped.detach().cpu().numpy()
 
     # Foreground labels are the class ids (usually 1..C)
     class_ids = list(label_manager.foreground_labels)
 
     out_json = {}
     for ch, cls_id in enumerate(class_ids):
-        coord, lik = _extract_landmark_coord_and_likelihood(probs[ch])  # returns (x,y,z), float
+        coord, lik = _extract_landmark_coord_and_likelihood_from_crop(
+            probs_cropped[ch], properties_dict['bbox_used_for_cropping'], properties_dict['shape_before_cropping'],
+            plans_manager.transpose_backward)  # returns (x,y,z), float
         if coord is None:
             out_json[str(int(cls_id))] = {
                 "coordinates": [None, None, None],

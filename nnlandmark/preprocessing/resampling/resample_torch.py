@@ -20,6 +20,44 @@ def resample_torch_simple(
         memefficient_seg_resampling: bool = False,
         mode='linear'
 ):
+    """
+    On cuda, the cached GPU memory is released after every call so that several preprocessing workers can share one
+    GPU. If the GPU runs out of memory the call is repeated on the CPU.
+    """
+    device = torch.device(device)
+    if device.type != 'cuda':
+        return _resample_torch_simple(data, new_shape, is_seg, num_threads, device, memefficient_seg_resampling, mode)
+
+    n_threads = torch.get_num_threads()
+    out_of_memory = False
+    try:
+        result = _resample_torch_simple(data, new_shape, is_seg, num_threads, device, memefficient_seg_resampling,
+                                        mode)
+    except torch.OutOfMemoryError:
+        # retry outside the except block, otherwise the traceback keeps the GPU tensors alive
+        out_of_memory = True
+
+    if out_of_memory:
+        torch.set_num_threads(n_threads)
+        torch.cuda.empty_cache()
+        print(f'WARNING: CUDA out of memory while resampling shape {tuple(data.shape)} -> {tuple(new_shape)}, '
+              f'falling back to CPU')
+        result = _resample_torch_simple(data, new_shape, is_seg, num_threads, torch.device('cpu'),
+                                        memefficient_seg_resampling, mode)
+
+    torch.cuda.empty_cache()
+    return result
+
+
+def _resample_torch_simple(
+        data: Union[torch.Tensor, np.ndarray],
+        new_shape: Union[Tuple[int, ...], List[int], np.ndarray],
+        is_seg: bool = False,
+        num_threads: int = 4,
+        device: torch.device = torch.device('cpu'),
+        memefficient_seg_resampling: bool = False,
+        mode='linear'
+):
     if mode == 'linear':
         if data.ndim == 4:
             torch_mode = 'trilinear'
@@ -80,9 +118,10 @@ def resample_torch_simple(
                 else:
                     for i, u in enumerate(unique_values):
                         if u == 0:
-                            pass
+                            continue
+                        # u.item(): a float tensor cannot be index_put into the int result
                         result[F.interpolate((data[None] == u).float(), new_shape, mode=torch_mode, antialias=False)[
-                                   0] > 0.5] = u
+                                   0] > 0.5] = u.item()
             else:
                 result = F.interpolate(data[None].float(), new_shape, mode=torch_mode, antialias=False)[0]
             if input_was_numpy:
@@ -123,8 +162,11 @@ def resample_torch_fornnunet(
         if was_numpy:
             data = torch.from_numpy(data)
 
-        assert len(axis) == 1
-        axis = axis[0]
+        # determine_do_sep_z_and_axis returns the low-resolution axis as a single int
+        if not isinstance(axis, (int, np.integer)):
+            assert len(axis) == 1
+            axis = axis[0]
+        axis = int(axis)
         tmp = "xyz"
         axis_letter = tmp[axis]
         others_int = [i for i in range(3) if i != axis]

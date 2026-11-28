@@ -132,6 +132,14 @@ nnLM_plan_experiment \
     -pl nnUNetPlannerResEncM
 ```
 
+For large images that need resampling, `nnUNetPlannerResEncM_torchres` creates ResEncM plans (`nnUNetResEncUNetMPlans_torchres`) that resample images, label maps and predicted logits with PyTorch on the GPU (linear interpolation) instead of the default resampling on the CPU. Preprocessing and inference with these plans need a GPU. If the GPU runs out of memory for a case, that case is resampled on the CPU. Images that already have the target spacing are not resampled, so for them these plans give the same preprocessed data.
+
+```bash
+nnLM_plan_experiment -d DATASET -pl nnUNetPlannerResEncM_torchres
+nnLM_preprocess -d DATASET -plans_name nnUNetResEncUNetMPlans_torchres -c 3d_fullres
+```
+Then train and predict with `-p nnUNetResEncUNetMPlans_torchres`.
+
 
 ## Training
 

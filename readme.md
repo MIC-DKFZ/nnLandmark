@@ -165,6 +165,8 @@ This scrip will create:
 - Multi-label segmentation .nii.gz for each case. Each landmark is represented by a label containing the top 27 voxels of the predicted heatmap.  
 - Prediction jsons for each case, containing voxel coordinates and a likelihood for each landmark.
 
+For large images, `--running_max` reduces memory and time: instead of building the full Gaussian-weighted average prediction of all sliding-window patches and folds, only the highest logit of every landmark (and its position) is kept while predicting. Each patch is still averaged over the folds (and mirrorings), but overlapping patches are not Gaussian-weighted and averaged: every patch only proposes peaks in the part of the image where it is the most central patch, and the maximum wins. The coordinates can therefore differ slightly from the default prediction. With `--running_max` only the prediction jsons are written (no segmentation, no `--save_probabilities`).
+
 
 ## Evaluation
 

@@ -48,12 +48,17 @@ class nnUNetPredictor(object):
                  verbose: bool = False,
                  verbose_preprocessing: bool = False,
                  allow_tqdm: bool = True,
-                 use_running_max: bool = False):
+                 use_running_max: bool = False,
+                 patch_batch_size: int = 1):
         """
         use_running_max: instead of the full Gaussian-weighted average of all patches, keep only the highest
         fold-averaged logit of every landmark and its position (see running_max.py). Faster and needs much less memory
         for large images, but the result can differ from the default and only the landmark JSON is exported.
+        patch_batch_size: number of sliding-window patches predicted together in one forward pass (both sliding
+        windows). Larger values can be faster but need more GPU memory; 1 = one patch at a time.
         """
+        if not isinstance(patch_batch_size, int) or isinstance(patch_batch_size, bool) or patch_batch_size < 1:
+            raise ValueError(f'patch_batch_size must be an integer >= 1, got {patch_batch_size!r}')
         self.verbose = verbose
         self.verbose_preprocessing = verbose_preprocessing
         self.allow_tqdm = allow_tqdm
@@ -65,6 +70,7 @@ class nnUNetPredictor(object):
         self.use_gaussian = use_gaussian
         self.use_mirroring = use_mirroring
         self.use_running_max = use_running_max
+        self.patch_batch_size = patch_batch_size
         self._running_max_networks = None  # (parameters, device, one network per fold), see _get_running_max_networks
         if device.type == 'cuda':
             torch.backends.cudnn.benchmark = True
@@ -629,6 +635,21 @@ class nnUNetPredictor(object):
             prediction /= (len(axes_combinations) + 1)
         return prediction
 
+    def _internal_patch_batch_producer(self, data: torch.Tensor, slicers, q: Queue):
+        """
+        Puts (up to self.patch_batch_size patches stacked along the batch axis on self.device, their slicers) into q,
+        then 'end'. The last batch can be smaller.
+        """
+        for i in range(0, len(slicers), self.patch_batch_size):
+            chunk = slicers[i:i + self.patch_batch_size]
+            q.put((torch.stack([data[s] for s in chunk]).to(self.device), chunk))
+        q.put('end')
+
+    def _maybe_print_patch_batch_oom_hint(self, e: Exception):
+        if isinstance(e, torch.cuda.OutOfMemoryError) and self.patch_batch_size > 1:
+            print(f'Out of GPU memory with patch_batch_size={self.patch_batch_size}. A smaller -patch_batch_size needs '
+                  f'less GPU memory.')
+
     @torch.inference_mode()
     def _internal_predict_sliding_window_return_logits(self,
                                                        data: torch.Tensor,
@@ -638,11 +659,6 @@ class nnUNetPredictor(object):
         predicted_logits = n_predictions = prediction = gaussian = workon = None
         results_device = self.device if do_on_device else torch.device('cpu')
 
-        def producer(d, slh, q):
-            for s in slh:
-                q.put((torch.clone(d[s][None], memory_format=torch.contiguous_format).to(self.device), s))
-            q.put('end')
-
         try:
             empty_cache(self.device)
 
@@ -651,7 +667,7 @@ class nnUNetPredictor(object):
                 print(f'move image to device {results_device}')
             data = data.to(results_device)
             queue = Queue(maxsize=2)
-            t = Thread(target=producer, args=(data, slicers, queue))
+            t = Thread(target=self._internal_patch_batch_producer, args=(data, slicers, queue))
             t.start()
 
             # preallocate arrays
@@ -678,15 +694,15 @@ class nnUNetPredictor(object):
                     if item == 'end':
                         queue.task_done()
                         break
-                    workon, sl = item
-                    prediction = self._internal_maybe_mirror_and_predict(workon)[0].to(results_device)
-                    
-                    if self.use_gaussian:
-                        prediction *= gaussian
-                    predicted_logits[sl] += prediction
-                    n_predictions[sl[1:]] += gaussian
+                    workon, chunk = item
+                    prediction = self._internal_maybe_mirror_and_predict(workon).to(results_device)
+                    for patch_prediction, sl in zip(prediction, chunk):
+                        if self.use_gaussian:
+                            patch_prediction *= gaussian
+                        predicted_logits[sl] += patch_prediction
+                        n_predictions[sl[1:]] += gaussian
                     queue.task_done()
-                    pbar.update()
+                    pbar.update(len(chunk))
             queue.join()
 
             # predicted_logits /= n_predictions
@@ -700,6 +716,7 @@ class nnUNetPredictor(object):
             del predicted_logits, n_predictions, prediction, gaussian, workon
             empty_cache(self.device)
             empty_cache(results_device)
+            self._maybe_print_patch_batch_oom_hint(e)
             raise e
         return predicted_logits
 
@@ -731,11 +748,11 @@ class nnUNetPredictor(object):
         return networks
 
     @torch.inference_mode()
-    def _internal_running_max_predict_patch(self, x: torch.Tensor, networks: List[nn.Module]) -> torch.Tensor:
-        """Logits of one patch, test-time mirroring averaged, averaged over the folds (float32)."""
-        prediction = self._internal_maybe_mirror_and_predict(x, networks[0])[0].float()
+    def _internal_running_max_predict_patches(self, x: torch.Tensor, networks: List[nn.Module]) -> torch.Tensor:
+        """Logits of a batch of patches (b, c, *patch_size), test-time mirroring and folds averaged (float32)."""
+        prediction = self._internal_maybe_mirror_and_predict(x, networks[0]).float()
         for network in networks[1:]:
-            prediction += self._internal_maybe_mirror_and_predict(x, network)[0]
+            prediction += self._internal_maybe_mirror_and_predict(x, network)
         if len(networks) > 1:
             prediction /= len(networks)
         return prediction
@@ -759,11 +776,6 @@ class nnUNetPredictor(object):
                  zip(slicers, owned_regions([[i.start for i in sl[1:]] for sl in slicers],
                                             self.configuration_manager.patch_size))}
 
-        def producer(d, slh, q):
-            for s in slh:
-                q.put((torch.clone(d[s][None], memory_format=torch.contiguous_format).to(self.device), s))
-            q.put('end')
-
         try:
             empty_cache(self.device)
             if self.verbose:
@@ -771,7 +783,7 @@ class nnUNetPredictor(object):
             data = data.to(data_device)
             queue = Queue(maxsize=2)
             # daemon: if a patch fails, a producer blocked on the full queue must not keep the process alive
-            t = Thread(target=producer, args=(data, slicers, queue), daemon=True)
+            t = Thread(target=self._internal_patch_batch_producer, args=(data, slicers, queue), daemon=True)
             t.start()
 
             if not self.allow_tqdm and self.verbose:
@@ -783,16 +795,18 @@ class nnUNetPredictor(object):
                     if item == 'end':
                         queue.task_done()
                         break
-                    workon, sl = item
-                    prediction = self._internal_running_max_predict_patch(workon, networks)
-                    origin = tuple(i.start for i in sl[1:])
-                    running_max_result.update(prediction, origin, valid_bounds, owned[origin])
+                    workon, chunk = item
+                    prediction = self._internal_running_max_predict_patches(workon, networks)
+                    for patch_prediction, sl in zip(prediction, chunk):
+                        origin = tuple(i.start for i in sl[1:])
+                        running_max_result.update(patch_prediction, origin, valid_bounds, owned[origin])
                     queue.task_done()
-                    pbar.update()
+                    pbar.update(len(chunk))
             queue.join()
         except Exception as e:
             del prediction, workon
             empty_cache(self.device)
+            self._maybe_print_patch_batch_oom_hint(e)
             raise e
         return running_max_result
 
@@ -1029,6 +1043,10 @@ def predict_entry_point_modelfolder():
                              'peaks where it is the most central patch and the maximum wins, so coordinates can differ '
                              'slightly from the default. Only the landmark JSON is written (no segmentation; '
                              '--save_probabilities is not supported). Default: off.')
+    parser.add_argument('-patch_batch_size', type=int, required=False, default=1,
+                        help='Number of sliding-window patches predicted together in one forward pass. Larger values '
+                             'can be faster on a GPU with spare memory but need more GPU memory; the predictions do '
+                             'not depend on it (apart from floating-point noise). Default: 1 (one patch at a time).')
 
     print(
         "\n#######################################################################\nPlease cite the following paper "
@@ -1066,7 +1084,8 @@ def predict_entry_point_modelfolder():
                                 verbose=args.verbose,
                                 allow_tqdm=not args.disable_progress_bar,
                                 verbose_preprocessing=args.verbose,
-                                use_running_max=args.running_max)
+                                use_running_max=args.running_max,
+                                patch_batch_size=args.patch_batch_size)
     predictor.initialize_from_trained_model_folder(args.m, args.f, args.chk)
     predictor.predict_from_files(args.i, args.o, save_probabilities=args.save_probabilities,
                                  overwrite=not args.continue_prediction,
@@ -1147,6 +1166,10 @@ def predict_entry_point():
                              'peaks where it is the most central patch and the maximum wins, so coordinates can differ '
                              'slightly from the default. Only the landmark JSON is written (no segmentation; '
                              '--save_probabilities is not supported). Default: off.')
+    parser.add_argument('-patch_batch_size', type=int, required=False, default=1,
+                        help='Number of sliding-window patches predicted together in one forward pass. Larger values '
+                             'can be faster on a GPU with spare memory but need more GPU memory; the predictions do '
+                             'not depend on it (apart from floating-point noise). Default: 1 (one patch at a time).')
 
     print(
         "\n#######################################################################\nPlease cite the following paper "
@@ -1195,7 +1218,8 @@ def predict_entry_point():
                                 verbose=args.verbose,
                                 verbose_preprocessing=args.verbose,
                                 allow_tqdm=not args.disable_progress_bar,
-                                use_running_max=args.running_max)
+                                use_running_max=args.running_max,
+                                patch_batch_size=args.patch_batch_size)
     predictor.initialize_from_trained_model_folder(
         model_folder,
         args.f,

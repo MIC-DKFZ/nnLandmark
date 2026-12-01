@@ -619,8 +619,8 @@ class nnUNetPredictor(object):
 
             # predicted_logits /= n_predictions
             torch.div(predicted_logits, n_predictions, out=predicted_logits)
-            # check for infs
-            if torch.any(torch.isinf(predicted_logits)):
+            # check for infs, one channel at a time (a bool mask of the whole array needs 1 byte per voxel and channel)
+            if any(torch.isinf(predicted_logits[c]).any().item() for c in range(predicted_logits.shape[0])):
                 raise RuntimeError('Encountered inf in predicted array. Aborting... If this problem persists, '
                                    'reduce value_scaling_factor in compute_gaussian or increase the dtype of '
                                    'predicted_logits to fp32')

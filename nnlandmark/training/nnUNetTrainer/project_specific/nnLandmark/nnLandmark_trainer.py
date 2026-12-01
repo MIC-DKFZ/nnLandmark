@@ -895,14 +895,20 @@ class nnLandmark_trainer_base(MotorRegressionTrainer_BCEtopK20Loss_moreDA_3_5kep
                 with torch.no_grad():
                     prediction = predictor.predict_sliding_window_return_logits(data)
                     empty_cache(self.device)
-                    prediction = F.sigmoid(prediction).float()
 
-                    # detect landmarks as maximum predicted value in each channel
-                    mx = prediction.max(-1)[0].max(-1)[0].max(-1)[0]
-                    detected_coords = [torch.argwhere(prediction[c] == mx[c])[0] for c in range(len(mx))]
+                    # detect landmarks as maximum predicted value in each channel. One channel at a time: same
+                    # sigmoid values and same first maximum as before, without a sigmoid copy and a float32 copy of
+                    # all channels at once
+                    detected_coords, det_p = [], []
+                    for c in range(prediction.shape[0]):
+                        probabilities = F.sigmoid(prediction[c])
+                        coords = torch.argwhere(probabilities == probabilities.max())[0]
+                        detected_coords.append(coords)
+                        det_p.append(probabilities[tuple(coords)].float().item())
+                        del probabilities
+                    del prediction
                     empty_cache(self.device)
 
-                det_p = [prediction[j][*i].item() for j, i in enumerate(detected_coords)]
                 detected_coords = [[i.item() for i in j] for j in detected_coords]
 
                 # convert coords to original geometry

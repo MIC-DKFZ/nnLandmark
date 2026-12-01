@@ -25,6 +25,7 @@ from nnlandmark.inference.nnLandmark.data_iterators import PreprocessAdapterFrom
     preprocessing_iterator_fromnpy
 from nnlandmark.inference.nnLandmark.export_prediction import export_prediction_from_logits, \
     convert_predicted_logits_to_segmentation_with_correct_shape
+from nnlandmark.inference.nnLandmark.running_max import RunningMaxResult, export_running_max_prediction, owned_regions
 from nnlandmark.inference.nnLandmark.sliding_window_prediction import compute_gaussian, \
     compute_steps_for_sliding_window
 
@@ -46,7 +47,13 @@ class nnUNetPredictor(object):
                  device: torch.device = torch.device('cuda'),
                  verbose: bool = False,
                  verbose_preprocessing: bool = False,
-                 allow_tqdm: bool = True):
+                 allow_tqdm: bool = True,
+                 use_running_max: bool = False):
+        """
+        use_running_max: instead of the full Gaussian-weighted average of all patches, keep only the highest
+        fold-averaged logit of every landmark and its position (see running_max.py). Faster and needs much less memory
+        for large images, but the result can differ from the default and only the landmark JSON is exported.
+        """
         self.verbose = verbose
         self.verbose_preprocessing = verbose_preprocessing
         self.allow_tqdm = allow_tqdm
@@ -57,6 +64,8 @@ class nnUNetPredictor(object):
         self.tile_step_size = tile_step_size
         self.use_gaussian = use_gaussian
         self.use_mirroring = use_mirroring
+        self.use_running_max = use_running_max
+        self._running_max_networks = None  # (parameters, device, one network per fold), see _get_running_max_networks
         if device.type == 'cuda':
             torch.backends.cudnn.benchmark = True
         else:
@@ -164,6 +173,11 @@ class nnUNetPredictor(object):
         print(f'found the following folds: {use_folds}')
         return use_folds
 
+    def _check_running_max_args(self, save_probabilities: bool):
+        if self.use_running_max and save_probabilities:
+            raise ValueError('The running max (--running_max) only exports landmark coordinates; it cannot save '
+                             'probabilities (--save_probabilities).')
+
     def _manage_input_and_output_lists(self, list_of_lists_or_source_folder: Union[str, List[List[str]]],
                                        output_folder_or_list_of_truncated_output_files: Union[None, str, List[str]],
                                        folder_with_segs_from_prev_stage: str = None,
@@ -192,7 +206,9 @@ class nnUNetPredictor(object):
                                      folder_with_segs_from_prev_stage is not None else None for i in caseids]
         # remove already predicted files from the lists
         if not overwrite and output_filename_truncated is not None:
-            tmp = [isfile(i + self.dataset_json['file_ending']) for i in output_filename_truncated]
+            # with the running max only the landmark JSON is written
+            ending = '.json' if self.use_running_max else self.dataset_json['file_ending']
+            tmp = [isfile(i + ending) for i in output_filename_truncated]
             if save_probabilities:
                 tmp2 = [isfile(i + '.npz') for i in output_filename_truncated]
                 tmp = [i and j for i, j in zip(tmp, tmp2)]
@@ -221,6 +237,7 @@ class nnUNetPredictor(object):
         """
         assert part_id <= num_parts, ("Part ID must be smaller than num_parts. Remember that we start counting with 0. "
                                       "So if there are 3 parts then valid part IDs are 0, 1, 2")
+        self._check_running_max_args(save_probabilities)
         if isinstance(output_folder_or_list_of_truncated_output_files, str):
             output_folder = output_folder_or_list_of_truncated_output_files
         elif isinstance(output_folder_or_list_of_truncated_output_files, list):
@@ -356,6 +373,9 @@ class nnUNetPredictor(object):
         each element returned by data_iterator must be a dict with 'data', 'ofile' and 'data_properties' keys!
         If 'ofile' is None, the result will be returned instead of written to a file
         """
+        if self.use_running_max:
+            self._check_running_max_args(save_probabilities)
+            return self._predict_from_data_iterator_running_max(data_iterator)
         with multiprocessing.get_context("spawn").Pool(num_processes_segmentation_export) as export_pool:
             worker_list = [i for i in export_pool._pool]
             r = []
@@ -421,6 +441,40 @@ class nnUNetPredictor(object):
         empty_cache(self.device)
         return ret
 
+    def _predict_from_data_iterator_running_max(self, data_iterator):
+        """
+        Like predict_from_data_iterator, for use_running_max. The result of a case is tiny, so it is exported right
+        away in this process (no export workers). Returns the landmark dicts of the cases without 'ofile'.
+        """
+        ret = []
+        for preprocessed in data_iterator:
+            data = preprocessed['data']
+            if isinstance(data, str):
+                delfile = data
+                data = torch.from_numpy(np.load(data))
+                os.remove(delfile)
+
+            ofile = preprocessed['ofile']
+            if ofile is not None:
+                print(f'\nPredicting {os.path.basename(ofile)} (running max):')
+            else:
+                print(f'\nPredicting image of shape {data.shape} (running max):')
+            print(f'perform_everything_on_device: {self.perform_everything_on_device}')
+
+            result = self.predict_logits_from_preprocessed_data(data)
+            landmarks = export_running_max_prediction(result, preprocessed['data_properties'], self.plans_manager,
+                                                      self.dataset_json, ofile)
+            if ofile is not None:
+                print(f'done with {os.path.basename(ofile)}')
+            else:
+                ret.append(landmarks)
+
+        if isinstance(data_iterator, MultiThreadedAugmenter):
+            data_iterator._finish()
+        compute_gaussian.cache_clear()
+        empty_cache(self.device)
+        return ret
+
     def predict_single_npy_array(self, input_image: np.ndarray, image_properties: dict,
                                  segmentation_previous_stage: np.ndarray = None,
                                  output_file_truncated: str = None,
@@ -437,7 +491,10 @@ class nnUNetPredictor(object):
                      default axis ordering for medical images is the one from SimpleITK. If you load with nibabel,
                      you need to transpose your axes AND your spacing from [x,y,z] to [z,y,x]!
         image_properties must only have a 'spacing' key!
+
+        With use_running_max, the landmark dict is returned (and written to output_file_truncated + '.json' if given).
         """
+        self._check_running_max_args(save_or_return_probabilities)
         ppa = PreprocessAdapterFromNpy([input_image], [segmentation_previous_stage], [image_properties],
                                        [output_file_truncated],
                                        self.plans_manager, self.dataset_json, self.configuration_manager,
@@ -448,6 +505,10 @@ class nnUNetPredictor(object):
 
         if self.verbose:
             print('predicting')
+        if self.use_running_max:
+            result = self.predict_logits_from_preprocessed_data(dct['data'])
+            return export_running_max_prediction(result, dct['data_properties'], self.plans_manager,
+                                                 self.dataset_json, output_file_truncated)
         predicted_logits = self.predict_logits_from_preprocessed_data(dct['data']).cpu()
 
         if self.verbose:
@@ -476,9 +537,19 @@ class nnUNetPredictor(object):
 
         RETURNED LOGITS HAVE THE SHAPE OF THE INPUT. THEY MUST BE CONVERTED BACK TO THE ORIGINAL IMAGE SIZE.
         SEE convert_predicted_logits_to_segmentation_with_correct_shape
+
+        With use_running_max, a RunningMaxResult is returned instead: the highest logit of every landmark over the
+        patches, each patch averaged over the folds (see running_max.py). Export it with export_running_max_prediction.
         """
         n_threads = torch.get_num_threads()
         torch.set_num_threads(default_num_processes if default_num_processes < n_threads else n_threads)
+        if self.use_running_max:
+            result = RunningMaxResult.create(self.label_manager.num_segmentation_heads - 1, data.shape[1:])
+            self.predict_sliding_window_return_logits(data, running_max_result=result)
+            if self.verbose: print('Prediction done')
+            torch.set_num_threads(n_threads)
+            return result
+
         prediction = None
 
         for params in self.list_of_parameters:
@@ -539,9 +610,10 @@ class nnUNetPredictor(object):
         return slicers
 
     @torch.inference_mode()
-    def _internal_maybe_mirror_and_predict(self, x: torch.Tensor) -> torch.Tensor:
+    def _internal_maybe_mirror_and_predict(self, x: torch.Tensor, network: Optional[nn.Module] = None) -> torch.Tensor:
         mirror_axes = self.allowed_mirroring_axes if self.use_mirroring else None
-        prediction = self.network(x)
+        network = self.network if network is None else network
+        prediction = network(x)
 
         if mirror_axes is not None:
             # check for invalid numbers in mirror_axes
@@ -553,7 +625,7 @@ class nnUNetPredictor(object):
                 c for i in range(len(mirror_axes)) for c in itertools.combinations(mirror_axes, i + 1)
             ]
             for axes in axes_combinations:
-                prediction += torch.flip(self.network(torch.flip(x, axes)), axes)
+                prediction += torch.flip(network(torch.flip(x, axes)), axes)
             prediction /= (len(axes_combinations) + 1)
         return prediction
 
@@ -631,9 +703,107 @@ class nnUNetPredictor(object):
             raise e
         return predicted_logits
 
+    def _get_running_max_networks(self) -> List[nn.Module]:
+        """
+        The networks the running max averages inside every patch: one per entry of self.list_of_parameters (only the
+        folds that were loaded, e.g. just one for -f 0 or -f all). A single fold uses self.network. With several folds,
+        a copy of the network per fold is built once and kept on self.device (reused for all cases).
+        """
+        if len(self.list_of_parameters) == 1:
+            base = self.network._orig_mod if isinstance(self.network, OptimizedModule) else self.network
+            base.load_state_dict(self.list_of_parameters[0])
+            return [self.network]
+        cached = self._running_max_networks
+        if cached is not None and cached[0] is self.list_of_parameters and cached[1] == self.device:
+            return cached[2]
+        self._running_max_networks = None
+        base = self.network._orig_mod if isinstance(self.network, OptimizedModule) else self.network
+        networks = []
+        with torch.inference_mode(False):  # called during inference; the copies must hold normal parameters
+            for params in self.list_of_parameters:
+                network = deepcopy(base)
+                network.load_state_dict(params)
+                network = network.to(self.device).eval()
+                if isinstance(self.network, OptimizedModule):
+                    network = torch.compile(network)
+                networks.append(network)
+        self._running_max_networks = (self.list_of_parameters, self.device, networks)
+        return networks
+
     @torch.inference_mode()
-    def predict_sliding_window_return_logits(self, input_image: torch.Tensor) \
-            -> Union[np.ndarray, torch.Tensor]:
+    def _internal_running_max_predict_patch(self, x: torch.Tensor, networks: List[nn.Module]) -> torch.Tensor:
+        """Logits of one patch, test-time mirroring averaged, averaged over the folds (float32)."""
+        prediction = self._internal_maybe_mirror_and_predict(x, networks[0])[0].float()
+        for network in networks[1:]:
+            prediction += self._internal_maybe_mirror_and_predict(x, network)[0]
+        if len(networks) > 1:
+            prediction /= len(networks)
+        return prediction
+
+    @torch.inference_mode()
+    def _internal_predict_sliding_window_running_max(self,
+                                                     data: torch.Tensor,
+                                                     slicers,
+                                                     do_on_device: bool,
+                                                     running_max_result: RunningMaxResult,
+                                                     valid_bounds):
+        """
+        Like _internal_predict_sliding_window_return_logits, but every patch prediction (mirroring and folds
+        averaged, no Gaussian weighting) only updates running_max_result, inside the region the patch owns (see
+        running_max.owned_regions). No full-size result array is allocated.
+        """
+        prediction = workon = None
+        data_device = self.device if do_on_device else torch.device('cpu')
+        networks = self._get_running_max_networks()
+        owned = {tuple(i.start for i in sl[1:]): r for sl, r in
+                 zip(slicers, owned_regions([[i.start for i in sl[1:]] for sl in slicers],
+                                            self.configuration_manager.patch_size))}
+
+        def producer(d, slh, q):
+            for s in slh:
+                q.put((torch.clone(d[s][None], memory_format=torch.contiguous_format).to(self.device), s))
+            q.put('end')
+
+        try:
+            empty_cache(self.device)
+            if self.verbose:
+                print(f'move image to device {data_device}')
+            data = data.to(data_device)
+            queue = Queue(maxsize=2)
+            # daemon: if a patch fails, a producer blocked on the full queue must not keep the process alive
+            t = Thread(target=producer, args=(data, slicers, queue), daemon=True)
+            t.start()
+
+            if not self.allow_tqdm and self.verbose:
+                print(f'running prediction (running max): {len(slicers)} steps')
+
+            with tqdm(desc=None, total=len(slicers), disable=not self.allow_tqdm) as pbar:
+                while True:
+                    item = queue.get()
+                    if item == 'end':
+                        queue.task_done()
+                        break
+                    workon, sl = item
+                    prediction = self._internal_running_max_predict_patch(workon, networks)
+                    origin = tuple(i.start for i in sl[1:])
+                    running_max_result.update(prediction, origin, valid_bounds, owned[origin])
+                    queue.task_done()
+                    pbar.update()
+            queue.join()
+        except Exception as e:
+            del prediction, workon
+            empty_cache(self.device)
+            raise e
+        return running_max_result
+
+    @torch.inference_mode()
+    def predict_sliding_window_return_logits(self, input_image: torch.Tensor,
+                                             running_max_result: Optional[RunningMaxResult] = None) \
+            -> Union[np.ndarray, torch.Tensor, RunningMaxResult]:
+        """
+        If running_max_result is given, the patches only update it (see running_max.py) and it is returned instead
+        of the logits.
+        """
         assert isinstance(input_image, torch.Tensor)
         self.network = self.network.to(self.device)
         self.network.eval()
@@ -660,6 +830,27 @@ class nnUNetPredictor(object):
                                                        None)
 
             slicers = self._internal_get_sliding_window_slicers(data.shape[1:])
+
+            if running_max_result is not None:
+                if len(self.configuration_manager.patch_size) != 3:
+                    raise NotImplementedError('The running max is only implemented for 3d configurations')
+                valid_bounds = [(i.start, i.stop) for i in slicer_revert_padding[1:]]
+                if self.perform_everything_on_device and self.device != 'cpu':
+                    try:
+                        self._internal_predict_sliding_window_running_max(data, slicers, True, running_max_result,
+                                                                          valid_bounds)
+                    except RuntimeError:
+                        # the maximum is idempotent: patches already seen do not change the result when repeated
+                        print('Prediction on device was unsuccessful, probably due to a lack of memory. Moving the '
+                              'image to CPU')
+                        empty_cache(self.device)
+                        self._internal_predict_sliding_window_running_max(data, slicers, False, running_max_result,
+                                                                          valid_bounds)
+                else:
+                    self._internal_predict_sliding_window_running_max(data, slicers, False, running_max_result,
+                                                                      valid_bounds)
+                empty_cache(self.device)
+                return running_max_result
 
             if self.perform_everything_on_device and self.device != 'cpu':
                 # we need to try except here because we can run OOM in which case we need to fall back to CPU as a results device
@@ -689,6 +880,7 @@ class nnUNetPredictor(object):
         """
         Just like predict_from_files but doesn't use any multiprocessing. Slow, but sometimes necessary
         """
+        self._check_running_max_args(save_probabilities)
         if isinstance(output_folder_or_list_of_truncated_output_files, str):
             output_folder = output_folder_or_list_of_truncated_output_files
         elif isinstance(output_folder_or_list_of_truncated_output_files, list):
@@ -750,6 +942,13 @@ class nnUNetPredictor(object):
 
             print(f'perform_everything_on_device: {self.perform_everything_on_device}')
 
+            if self.use_running_max:
+                result = self.predict_logits_from_preprocessed_data(torch.from_numpy(data))
+                landmarks = export_running_max_prediction(result, data_properties, self.plans_manager,
+                                                          self.dataset_json, of)
+                if of is None:
+                    ret.append(landmarks)
+                continue
             prediction = self.predict_logits_from_preprocessed_data(torch.from_numpy(data)).cpu()
 
             if of is not None:
@@ -822,6 +1021,14 @@ def predict_entry_point_modelfolder():
     parser.add_argument('--disable_progress_bar', action='store_true', required=False, default=False,
                         help='Set this flag to disable progress bar. Recommended for HPC environments (non interactive '
                              'jobs)')
+    parser.add_argument('--running_max', action='store_true', required=False, default=False,
+                        help='Lower-memory, faster landmark extraction for large images: keep only the highest logit '
+                             'of every landmark over all sliding-window patches instead of building the full '
+                             'Gaussian-weighted average prediction. Each patch is still averaged over the folds and '
+                             'mirrorings, but overlapping patches are not Gaussian-weighted: every patch only proposes '
+                             'peaks where it is the most central patch and the maximum wins, so coordinates can differ '
+                             'slightly from the default. Only the landmark JSON is written (no segmentation; '
+                             '--save_probabilities is not supported). Default: off.')
 
     print(
         "\n#######################################################################\nPlease cite the following paper "
@@ -858,7 +1065,8 @@ def predict_entry_point_modelfolder():
                                 device=device,
                                 verbose=args.verbose,
                                 allow_tqdm=not args.disable_progress_bar,
-                                verbose_preprocessing=args.verbose)
+                                verbose_preprocessing=args.verbose,
+                                use_running_max=args.running_max)
     predictor.initialize_from_trained_model_folder(args.m, args.f, args.chk)
     predictor.predict_from_files(args.i, args.o, save_probabilities=args.save_probabilities,
                                  overwrite=not args.continue_prediction,
@@ -931,6 +1139,14 @@ def predict_entry_point():
     parser.add_argument('--disable_progress_bar', action='store_true', required=False, default=False,
                         help='Set this flag to disable progress bar. Recommended for HPC environments (non interactive '
                              'jobs)')
+    parser.add_argument('--running_max', action='store_true', required=False, default=False,
+                        help='Lower-memory, faster landmark extraction for large images: keep only the highest logit '
+                             'of every landmark over all sliding-window patches instead of building the full '
+                             'Gaussian-weighted average prediction. Each patch is still averaged over the folds and '
+                             'mirrorings, but overlapping patches are not Gaussian-weighted: every patch only proposes '
+                             'peaks where it is the most central patch and the maximum wins, so coordinates can differ '
+                             'slightly from the default. Only the landmark JSON is written (no segmentation; '
+                             '--save_probabilities is not supported). Default: off.')
 
     print(
         "\n#######################################################################\nPlease cite the following paper "
@@ -978,7 +1194,8 @@ def predict_entry_point():
                                 device=device,
                                 verbose=args.verbose,
                                 verbose_preprocessing=args.verbose,
-                                allow_tqdm=not args.disable_progress_bar)
+                                allow_tqdm=not args.disable_progress_bar,
+                                use_running_max=args.running_max)
     predictor.initialize_from_trained_model_folder(
         model_folder,
         args.f,
